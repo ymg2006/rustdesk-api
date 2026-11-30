@@ -1,0 +1,1 @@
+import{_ as e}from"./_plugin-vue_export-helper-DlAUqK2U.js";import{S as o,T as t}from"./_@vue-D5uAtcmp.js";const r={name:"404"};function n(c,s,a,_,p,f){return o(),t("h1",null,"404")}const i=e(r,[["render",n]]);export{i as default};

@@ -35,13 +35,16 @@ func compatibilityRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldDir) })
 	oldConfig, oldLog := global.Config, global.Logger
+	oldValidator := global.Validator
 	oldService, oldDB, oldServiceLog, oldServiceConfig := service.AllService, service.DB, service.Logger, service.Config
 	t.Cleanup(func() {
 		global.Config, global.Logger = oldConfig, oldLog
+		global.Validator = oldValidator
 		service.AllService, service.DB, service.Logger, service.Config = oldService, oldDB, oldServiceLog, oldServiceConfig
 	})
 	global.Config = config.Config{}
 	global.Logger = logrus.New()
+	global.ApiInitValidator()
 	service.Logger = global.Logger
 	service.Config = &global.Config
 	service.AllService = &service.Service{}
@@ -49,7 +52,7 @@ func compatibilityRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.AppRelease{}, &model.AccountOpLog{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.AppRelease{}, &model.AccountOpLog{}, &model.ServerCmd{}); err != nil {
 		t.Fatal(err)
 	}
 	service.DB = db
@@ -100,6 +103,19 @@ func seedWebSession(t *testing.T, db *gorm.DB, id uint, role, token string) {
 
 func TestWebRoutesRegisterAndKeepAuthContracts(t *testing.T) {
 	g, db := compatibilityRouter(t)
+	if path := os.Getenv("RUSTDESK_API_ROUTE_INVENTORY"); path != "" {
+		routes := make([]map[string]string, 0)
+		for _, r := range g.Routes() {
+			routes = append(routes, map[string]string{"Method": r.Method, "Path": r.Path})
+		}
+		data, err := json.Marshal(routes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	seedWebSession(t, db, 1, "admin", "admin-session")
 	seedWebSession(t, db, 2, "user", "user-session")
 	for _, path := range []string{"/api/admin/server/info", "/api/admin/config/admin"} {
@@ -164,5 +180,26 @@ func TestWebStatusTogglePreservesAdminRole(t *testing.T) {
 	}
 	if res := webRequest(t, g, "POST", "/api/admin/user/set_status", `{"id":1,"status":2}`, "admin-session"); res.Code == 0 {
 		t.Fatal("super admin was disabled")
+	}
+}
+
+func TestWebCommandEditUsesExistingHandler(t *testing.T) {
+	g, db := compatibilityRouter(t)
+	seedWebSession(t, db, 1, "admin", "admin-session")
+	seedWebSession(t, db, 2, "user", "user-session")
+	cmd := &model.ServerCmd{Cmd: "h", Explain: "original", Target: "21115"}
+	if err := db.Create(cmd).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := `{"id":1,"cmd":"h","explain":"updated","target":"21115"}`
+	if res := webRequest(t, g, "POST", "/api/admin/rustdesk/cmdUpdate", body, "user-session"); res.Code != 403 {
+		t.Fatalf("non-admin command edit: %#v", res)
+	}
+	if res := webRequest(t, g, "POST", "/api/admin/rustdesk/cmdUpdate", body, "admin-session"); res.Code != 0 {
+		t.Fatalf("command edit: %#v", res)
+	}
+	got := service.AllService.ServerCmdService.Info(cmd.Id)
+	if got.Explain != "updated" {
+		t.Fatalf("command edit did not persist: %#v", got)
 	}
 }
