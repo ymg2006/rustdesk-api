@@ -158,6 +158,11 @@ description = "Decode oauth user info error."
 one = "Error al decodificar la información del usuario de Oauth."
 other = "Error al decodificar la información del usuario de Oauth."
 
+[PasswordRequired]
+description = "Password is required when creating a user."
+one = "Se requiere una contraseña inicial al crear el usuario; de lo contrario, no podrá iniciar sesión."
+other = "Se requiere una contraseña inicial al crear el usuario; de lo contrario, no podrá iniciar sesión."
+
 [OldPasswordError]
 description = "Old password error."
 one = "Error con la contraseña anterior."
@@ -514,3 +519,7 @@ description = "Invalid cleanup years."
 one = "Parámetros no válidos. Solo se pueden limpiar mensajes con más de 1 o 3 años."
 other = "Parámetros no válidos. Solo se pueden limpiar mensajes con más de 1 o 3 años."
 
+[AdminAuthFailed]
+description = "Super admin authorization failed."
+one = "Error de autorización del superadministrador."
+other = "Error de autorización del superadministrador."

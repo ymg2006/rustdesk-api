@@ -35,6 +35,14 @@ type Service struct {
 	*SubscribeService
 	*InviteCodeService
 	*AnnouncementService
+	*AccountOpLogService
+	*AddressBookOpLogService
+	*LogCleanupService
+	*AuditRetentionService
+	*StorageRetentionService
+	*SettingService
+	*PunchExchangeService
+	*NodeService
 }
 
 type Dependencies struct {
@@ -63,6 +71,14 @@ func New(c *config.Config, g *gorm.DB, l *log.Logger, j *jwt.Jwt, lo lock.Locker
 	AllService.SubscribeService = NewSubscribeService()
 	AllService.InviteCodeService = NewInviteCodeService()
 	AllService.AnnouncementService = &AnnouncementService{}
+	AllService.PunchExchangeService = NewPunchExchangeService()
+	// 无状态服务也要显式初始化：虽可对 nil 接收者调用不碰字段的方法，
+	// 但那属于依赖巧合，迟早踩坑。
+	AllService.SettingService = &SettingService{}
+	AllService.AuditRetentionService = &AuditRetentionService{}
+	AllService.StorageRetentionService = &StorageRetentionService{}
+	AllService.LogCleanupService = &LogCleanupService{}
+	AllService.NodeService = &NodeService{}
 	return AllService
 }
 

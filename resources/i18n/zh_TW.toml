@@ -158,6 +158,11 @@ description = "Decode oauth user info error."
 one = "解析 OAuth 使用者資訊錯誤。"
 other = "解析 OAuth 使用者資訊錯誤。"
 
+[PasswordRequired]
+description = "Password is required when creating a user."
+one = "建立使用者時必須設定初始密碼，否則無法登入。"
+other = "建立使用者時必須設定初始密碼，否則無法登入。"
+
 [OldPasswordError]
 description = "Old password error."
 one = "舊密碼錯誤。"
@@ -514,3 +519,7 @@ description = "Invalid cleanup years."
 one = "參數錯誤，僅支援清理超過1年或3年的訊息。"
 other = "參數錯誤，僅支援清理超過1年或3年的訊息。"
 
+[AdminAuthFailed]
+description = "Super admin authorization failed."
+one = "超級管理員授權校驗失敗。"
+other = "超級管理員授權校驗失敗。"

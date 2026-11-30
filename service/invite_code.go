@@ -54,7 +54,11 @@ func (s *InviteCodeService) Generate(plan string, userID uint, boundOrderID stri
 // GenerateWithDB generates an invitation code on the specified DB connection (can be transaction tx).
 // tx must be passed in the transaction callback, otherwise SQLite will cause "database is locked" deadlock due to database-level exclusive lock.
 func (s *InviteCodeService) GenerateWithDB(db *gorm.DB, plan string, userID uint, boundOrderID string, expireDays int) (*model.InviteCode, error) {
-	// Retry up to 10 times to avoid unique index conflicts
+	// 永久码：码本身过期时间设为 9999 年
+	if plan == "forever" || expireDays >= 9999 {
+		expireDays = 99999
+	}
+	// 重试最多 10 次以避免唯一索引冲突
 	var code *model.InviteCode
 	for i := 0; i < 10; i++ {
 		codeStr := s.generateCode()
@@ -62,7 +66,7 @@ func (s *InviteCodeService) GenerateWithDB(db *gorm.DB, plan string, userID uint
 			Code:         codeStr,
 			Plan:         plan,
 			ExpireDays:   expireDays,
-			ExpireAt:     time.Now().AddDate(0, 0, expireDays),
+			ExpireAt:     expireAtFor(expireDays),
 			Status:       "unused",
 			BoundOrderID: boundOrderID,
 		}
@@ -79,8 +83,16 @@ func (s *InviteCodeService) GenerateWithDB(db *gorm.DB, plan string, userID uint
 	return nil, fmt.Errorf("generate invite code: failed after 10 retries")
 }
 
-// Activate Activate user subscription using invitation code (deferral strategy)
-// Transaction: update code status + update user.subscription_expire_at
+// expireAtFor 计算授权码的码本身过期时间；永久码返回 9999 年
+func expireAtFor(expireDays int) time.Time {
+	if expireDays >= 9999 {
+		return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	return time.Now().AddDate(0, 0, expireDays)
+}
+
+// Activate 使用邀请码激活用户订阅（顺延策略）
+// 事务：更新 code 状态 + 更新 user.subscription_expire_at
 func (s *InviteCodeService) Activate(codeStr string, userID uint) (*model.InviteCode, error) {
 	lockKey := fmt.Sprintf("invite-code-activate:user:%d", userID)
 	Lock.Lock(lockKey)
@@ -130,19 +142,22 @@ func (s *InviteCodeService) Activate(codeStr string, userID uint) (*model.Invite
 			return fmt.Errorf("load user for activation: %w", err)
 		}
 		var newExpire time.Time
-		periodDuration := time.Duration(ic.ExpireDays*24) * time.Hour
-		if user.SubscriptionExpireAt == nil || user.SubscriptionExpireAt.Before(now) {
-			newExpire = now.Add(periodDuration)
+		if ic.IsForever() {
+			// 永久授权码：会员设为 9999 年
+			newExpire = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 		} else {
-			newExpire = user.SubscriptionExpireAt.Add(periodDuration)
+			periodDuration := time.Duration(ic.ExpireDays*24) * time.Hour
+			if user.SubscriptionExpireAt == nil || user.SubscriptionExpireAt.Before(now) {
+				newExpire = now.Add(periodDuration)
+			} else {
+				newExpire = user.SubscriptionExpireAt.Add(periodDuration)
+			}
 		}
-		// Synchronously update expired_at
-		expiredAt := newExpire.Unix()
+		// Keep account expiry independent of subscription expiry.
 		result := tx.Model(&model.User{}).Where("id = ?", userID).
 			Updates(map[string]interface{}{
 				"subscription_plan":      ic.Plan,
 				"subscription_expire_at": &newExpire,
-				"expired_at":             expiredAt,
 			})
 		if result.Error != nil {
 			return result.Error

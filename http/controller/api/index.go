@@ -157,6 +157,14 @@ func (i *Index) Heartbeat(c *gin.Context) {
 		}
 	}
 
+	// 直连合规执法：把待下发的强制断开指令随心跳带出去。
+	// 客户端 sync 收到 disconnect 后会主动断开对应的 conn_id。
+	// 注意这条通道走 HTTP 心跳，与数据传输方式无关——即使是 P2P 直连
+	// 会话也能被切断（主机侧心跳一直在跑）。
+	if ids := service.AllService.PunchExchangeService.PopDisconnects(info.Id); len(ids) > 0 {
+		resp["disconnect"] = ids
+	}
+
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -189,6 +197,8 @@ func (i *Index) Version(c *gin.Context) {
 // @Router /server/info [get]
 func (i *Index) ServerInfo(c *gin.Context) {
 	v := service.AllService.AppService.GetAppVersion()
+	// 统一返回标准 Response 结构（code=0/message/data），
+	// 否则前端拦截器会因缺少 code 字段误判失败并弹出 "error"。
 	response.Success(c, gin.H{
 		"backend_version": v,
 	})

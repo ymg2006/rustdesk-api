@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -22,10 +23,38 @@ import (
 type User struct {
 }
 
-// Detail Administrator
-// @Tags user
-// @Summary Admin details
-// @Description Administrator details
+// verifyAdminReconfirm 创建/提升管理员时的二次确认：
+// 操作者必须自行填写超级管理员账户（最早创建的管理员，Role=admin 且 id 最小）的用户名、
+// 登录密码；若该账户开启了 MFA 还需校验其动态码。
+// 出于防暴力破解考虑，接口不返回超级管理员的用户名，任何校验失败统一返回
+// "AdminAuthFailed"（不区分用户名/密码/MFA 哪个出错），避免攻击者枚举有效账号。
+func verifyAdminReconfirm(verifyUsername, verifyPassword, mfaCode string) (bool, string) {
+	root := service.AllService.UserService.RootAdmin()
+	if root == nil {
+		return false, "AdminAuthFailed"
+	}
+	// 用户名必须与超级管理员一致（大小写不敏感）
+	if !strings.EqualFold(strings.TrimSpace(verifyUsername), root.Username) {
+		return false, "AdminAuthFailed"
+	}
+	// 校验超级管理员密码
+	ok, _, err := utils.VerifyPassword(root.Password, verifyPassword)
+	if err != nil || !ok {
+		return false, "AdminAuthFailed"
+	}
+	// 若超级管理员开启了 MFA，必须校验其动态码
+	if root.MfaEnabled {
+		if !service.AllService.UserService.VerifyMfaCode(root, mfaCode) {
+			return false, "AdminAuthFailed"
+		}
+	}
+	return true, ""
+}
+
+// Detail 管理员
+// @Tags 用户
+// @Summary 管理员详情
+// @Description 管理员详情
 // @Accept  json
 // @Produce  json
 // @Param id path int true "ID"
@@ -66,18 +95,51 @@ func (ct *User) Create(c *gin.Context) {
 		response.Fail(c, 101, errList[0])
 		return
 	}
+	// 手动创建用户必须设置初始密码，否则用户无法登录
+	if strings.TrimSpace(f.Password) == "" {
+		response.Fail(c, 101, response.TranslateMsg(c, "PasswordRequired"))
+		return
+	}
 	u := f.ToUser()
-	// Compatible with old fields: synchronization when is_admin=true is set but role is not passed
-	if u.Role == "" && u.IsAdmin != nil && *u.IsAdmin {
-		u.Role = "admin"
-	} else if u.Role == "" {
-		u.Role = "user"
+	// 创建时设置初始密码
+	u.Password = f.Password
+	// role 兜底：未传 role 时按 is_admin 推断
+	if u.Role == "" {
+		if u.IsAdmin != nil && *u.IsAdmin {
+			u.Role = "admin"
+		} else {
+			u.Role = "user"
+		}
+	}
+	// 与 Update 一致：以 role 为准同步 is_admin，保证 IsAdmin() 两字段一致
+	if u.Role == "admin" {
+		isAdminTrue := true
+		u.IsAdmin = &isAdminTrue
+	} else {
+		isAdminFalse := false
+		u.IsAdmin = &isAdminFalse
+	}
+	// 新建管理员：必须超级管理员账户二次确认（其用户名 + 密码 + MFA）
+	if u.Role == "admin" {
+		if ok, errMsg := verifyAdminReconfirm(f.VerifyUsername, f.VerifyPassword, f.MfaCode); !ok {
+			response.Fail(c, 101, response.TranslateMsg(c, errMsg))
+			return
+		}
 	}
 	err := service.AllService.UserService.Create(u)
 	if err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
+	// 记录管理员新建账户审计
+	cur := service.AllService.UserService.CurUser(c)
+	opId := uint(0)
+	opName := ""
+	if cur != nil {
+		opId = cur.Id
+		opName = cur.Username
+	}
+	_ = service.AllService.AccountOpLogService.Log(opId, opName, u.Id, u.Username, "create", "管理员创建账户")
 	response.Success(c, nil)
 }
 
@@ -114,10 +176,50 @@ func (ct *User) List(c *gin.Context) {
 	response.Success(c, res)
 }
 
-// Update Edit
-// @Tags user
-// @Summary Admin edit
-// @Description Admin edit
+// SetStatus 仅修改启用/禁用状态。
+//
+// 为什么不复用 Update：用户列表里的"启用/禁用"开关原先直接把整行数据回传给
+// Update，等于每次切换状态都会重写角色、昵称、分组等字段——管理员被静默
+// 降级就是这么发生的（列表里的 role 与实际管理员身份不一致时会互相覆盖）。
+// 状态变更应当只改状态。
+func (ct *User) SetStatus(c *gin.Context) {
+	f := &struct {
+		Id     uint             `json:"id"`
+		Status model.StatusCode `json:"status"`
+	}{}
+	if err := c.ShouldBindJSON(f); err != nil || f.Id == 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	old := service.AllService.UserService.InfoById(f.Id)
+	if old.Id == 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		return
+	}
+	// 禁用管理员时同样要防锁死后台
+	if service.AllService.UserService.IsAdmin(old) && f.Status != model.COMMON_STATUS_ENABLE {
+		if old.Id == 1 {
+			response.Fail(c, 101, "不能禁用超级管理员(id=1)")
+			return
+		}
+		if service.AllService.UserService.CountEnabledAdmins() <= 1 {
+			response.Fail(c, 101, "这是系统中最后一个管理员，不能禁用，请先设置其他管理员")
+			return
+		}
+	}
+	if err := service.DB.Model(&model.User{}).Where("id = ?", f.Id).
+		Update("status", f.Status).Error; err != nil {
+		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
+		return
+	}
+	recordOpLog(c, old, "update", "修改账户状态")
+	response.Success(c, nil)
+}
+
+// Update 编辑
+// @Tags 用户
+// @Summary 管理员编辑
+// @Description 管理员编辑
 // @Accept  json
 // @Produce  json
 // @Param body body admin.UserForm true "User information"
@@ -141,17 +243,75 @@ func (ct *User) Update(c *gin.Context) {
 		return
 	}
 	u := f.ToUser()
-	// Compatible with old fields: synchronization when is_admin=true is set but role is not passed
-	if u.Role == "" && u.IsAdmin != nil && *u.IsAdmin {
-		u.Role = "admin"
-	} else if u.Role == "" {
-		u.Role = "user"
+	oldUser := service.AllService.UserService.InfoById(f.Id)
+	if oldUser.Id == 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
+		return
+	}
+	// role 归一化。
+	//
+	// 关键修复：旧实现是"role 为空就按 is_admin 推断，推断不出就当普通用户"，
+	// 于是任何**没有显式传 role** 的编辑（典型是用户列表里的"启用/禁用"开关，
+	// 它把整行数据回传）都会把管理员静默降级成普通用户——初始 admin 就是
+	// 这么丢掉管理员身份的。
+	//
+	// 现在的规则：未传 role 时**沿用数据库里的旧值**，只有旧值也为空才做推断。
+	// 即"编辑不改变角色"，除非请求明确要求改角色。
+	if u.Role == "" {
+		u.Role = oldUser.Role
+	}
+	if u.Role == "" {
+		if service.AllService.UserService.IsAdmin(oldUser) {
+			u.Role = "admin"
+		} else {
+			u.Role = "user"
+		}
+	}
+	// IsAdmin() 中 role=="admin" 或 is_admin=true 任一为真即管理员。
+	// 编辑时若只改 role 不同步 is_admin，Updates 会跳过 nil 的 is_admin，
+	// 导致降级后 is_admin 仍为 true（普通用户仍能进后台看系统设置）。
+	// 以 role 为准双向同步 is_admin。
+	if u.Role == "admin" {
+		isAdminTrue := true
+		u.IsAdmin = &isAdminTrue
+	} else {
+		isAdminFalse := false
+		u.IsAdmin = &isAdminFalse
+	}
+	// 保护管理员不至于被误操作锁死后台：
+	//   - 超级管理员(id=1) 不允许降级或禁用；
+	//   - 系统里最后一个管理员不允许降级或禁用（否则没人能再进后台）。
+	wasAdmin := service.AllService.UserService.IsAdmin(oldUser)
+	willBeAdmin := u.Role == "admin"
+	willBeEnabled := u.Status == model.COMMON_STATUS_ENABLE
+	if wasAdmin && (!willBeAdmin || !willBeEnabled) {
+		if oldUser.Id == 1 {
+			response.Fail(c, 101, "不能降级或禁用超级管理员(id=1)")
+			return
+		}
+		if service.AllService.UserService.CountEnabledAdmins() <= 1 {
+			response.Fail(c, 101, "这是系统中最后一个管理员，不能降级或禁用，请先设置其他管理员")
+			return
+		}
+	}
+	// 将普通用户提升为管理员：必须超级管理员账户二次确认（其用户名 + 密码 + MFA）
+	if willBeAdmin && !wasAdmin {
+		if ok, errMsg := verifyAdminReconfirm(f.VerifyUsername, f.VerifyPassword, f.MfaCode); !ok {
+			response.Fail(c, 101, response.TranslateMsg(c, errMsg))
+			return
+		}
 	}
 	err := service.AllService.UserService.Update(u)
 	if err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
+	// 管理员身份发生变化（提升/降级）时，清除该用户所有会话令牌，强制重新登录，
+	// 避免降级后其旧后台会话仍持管理员权限继续访问系统设置等管理接口。
+	if service.AllService.UserService.IsAdmin(oldUser) != service.AllService.UserService.IsAdmin(u) {
+		_ = service.AllService.UserService.FlushToken(u)
+	}
+	recordOpLog(c, u, "update", "管理员编辑账户")
 	response.Success(c, nil)
 }
 
@@ -182,6 +342,7 @@ func (ct *User) Delete(c *gin.Context) {
 	if u.Id > 0 {
 		err := service.AllService.UserService.Delete(u)
 		if err == nil {
+			recordOpLog(c, u, "delete", "管理员删除账户")
 			response.Success(c, nil)
 			return
 		}
@@ -225,6 +386,7 @@ func (ct *User) UpdatePassword(c *gin.Context) {
 	}
 	// After changing the password, clear all session tokens for the user and force a re-login to prevent old tokens from being used fraudulently.
 	_ = service.AllService.UserService.FlushToken(u)
+	recordOpLog(c, u, "update", "管理员重置账户密码")
 	response.Success(c, nil)
 }
 
@@ -286,6 +448,7 @@ func (ct *User) ChangeCurPwd(c *gin.Context) {
 	}
 	// After changing the password, clear all session tokens of the current user and force a re-login to prevent old tokens from being used fraudulently.
 	_ = service.AllService.UserService.FlushToken(u)
+	recordOpLog(c, u, "update", "用户修改自己密码")
 	response.Success(c, nil)
 }
 
@@ -386,6 +549,7 @@ func (ct *User) MfaEnable(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}
+	recordOpLog(c, u, "update", "用户启用 MFA")
 	response.Success(c, gin.H{"recovery_codes": codes})
 }
 
@@ -417,6 +581,7 @@ func (ct *User) MfaDisable(c *gin.Context) {
 	}
 	// After turning off MFA, clear all session tokens of the current user and force a re-login to prevent old tokens from being used fraudulently.
 	_ = service.AllService.UserService.FlushToken(u)
+	recordOpLog(c, u, "update", "用户关闭 MFA")
 	response.Success(c, nil)
 }
 
@@ -457,6 +622,7 @@ func (ct *User) MfaReset(c *gin.Context) {
 	}
 	// After resetting MFA, clear all session tokens of the user and force a re-login to prevent old tokens from being used fraudulently.
 	_ = service.AllService.UserService.FlushToken(u)
+	recordOpLog(c, u, "update", "管理员重置用户 MFA")
 	response.Success(c, nil)
 }
 
@@ -521,6 +687,10 @@ func (ct *User) Register(c *gin.Context) {
 	if regStatus != model.COMMON_STATUS_DISABLED && regStatus != model.COMMON_STATUS_ENABLE {
 		regStatus = model.COMMON_STATUS_ENABLE
 	}
+	// 通过授权码注册的用户：直接启用，无需管理员手动启用账户
+	if global.Config.App.InviteOnly && f.InviteCode != "" {
+		regStatus = model.COMMON_STATUS_ENABLE
+	}
 
 	u := service.AllService.UserService.Register(f.Username, f.Email, f.Password, regStatus, userExpiredAt)
 	if u == nil || u.Id == 0 {
@@ -557,17 +727,33 @@ func (ct *User) Register(c *gin.Context) {
 				response.Fail(c, 101, response.TranslateMsg(c, "InviteCodeInvalid"))
 				return
 			}
-			periodDuration := time.Duration(ic.ExpireDays*24) * time.Hour
-			newExpire := now.Add(periodDuration)
-			expiredAt := newExpire.Unix()
+			// 授权码绑定付费会员时长
+			var newExpire time.Time
+			if ic.IsForever() {
+				// 永久授权码：会员设为 9999 年
+				newExpire = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+			} else {
+				periodDuration := time.Duration(ic.ExpireDays*24) * time.Hour
+				newExpire = now.Add(periodDuration)
+			}
+			// 只更新订阅时长；expired_at 保持 0（永不过期），
+			// 保证订阅到期后用户仍可登录后台续费。
 			global.DB.Model(&model.User{}).Where("id = ?", u.Id).
 				Updates(map[string]interface{}{
 					"subscription_plan":      ic.Plan,
 					"subscription_expire_at": &newExpire,
-					"expired_at":             expiredAt,
 				})
 		}
 	}
+
+	// 登录后台与远程连接是两种独立情况：
+	// 1. 注册用户账户 expired_at=0（永不过期），可正常登录后台；
+	// 2. 远程连接必须付费会员且在有效期内（subscription_expire_at 有效），
+	//    未付费用户 subscription_expire_at 为 nil（status=none），客户端会拒绝连接。
+	// 因此注册时不再默认设置永久订阅，仅当使用授权码激活时才绑定订阅时长。
+
+	// 记录账户新建操作审计
+	_ = service.AllService.AccountOpLogService.Log(u.Id, u.Username, u.Id, u.Username, "create", "用户注册新建账户")
 
 	if regStatus == model.COMMON_STATUS_DISABLED {
 		// Requires administrator review

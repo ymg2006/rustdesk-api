@@ -7,8 +7,9 @@ import (
 type UserForm struct {
 	Id       uint   `json:"id"`
 	Username string `json:"username" validate:"required,gte=2,lte=32"`
-	Email    string `json:"email"` // validate:"required,email" is not enforced for email.
-	//Password string           `json:"password" validate:"required,gte=4,lte=20"`
+	Email    string `json:"email"` //validate:"required,email" email不强制
+	// 创建时必填初始密码（用户需凭密码登录）；编辑时不改密码（Update 忽略该字段）
+	Password  string           `json:"password"`
 	Nickname  string           `json:"nickname"`
 	Avatar    string           `json:"avatar"`
 	GroupId   uint             `json:"group_id" validate:"required"`
@@ -17,6 +18,10 @@ type UserForm struct {
 	Status    model.StatusCode `json:"status" validate:"required,gte=0"`
 	Remark    string           `json:"remark"`
 	ExpiredAt int64            `json:"expired_at"`
+	// 设置/提升管理员时的二次确认（须以超级管理员账户凭据授权）
+	VerifyUsername string `json:"verify_username"` // 超级管理员用户名（由操作者自行填写，接口不返回）
+	VerifyPassword string `json:"verify_password"` // 超级管理员登录密码
+	MfaCode        string `json:"mfa_code"`        // 超级管理员 MFA 动态码（其开启 MFA 时必填）
 }
 
 func (uf *UserForm) FromUser(user *model.User) *UserForm {

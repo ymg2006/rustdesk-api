@@ -242,20 +242,24 @@ func (s *SubscribeService) HandleNotify(params map[string]string) (bool, error) 
 		if err := tx.Where("id = ?", order.UserID).First(user).Error; err != nil {
 			return err
 		}
-		periodDuration := time.Duration(periodDays*24) * time.Hour
 		var newExpire time.Time
-		if user.SubscriptionExpireAt == nil || user.SubscriptionExpireAt.Before(now) {
-			newExpire = now.Add(periodDuration)
+		if ic.IsForever() {
+			// 永久套餐：会员设为 9999 年
+			newExpire = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 		} else {
-			newExpire = user.SubscriptionExpireAt.Add(periodDuration)
+			periodDuration := time.Duration(periodDays*24) * time.Hour
+			if user.SubscriptionExpireAt == nil || user.SubscriptionExpireAt.Before(now) {
+				newExpire = now.Add(periodDuration)
+			} else {
+				newExpire = user.SubscriptionExpireAt.Add(periodDuration)
+			}
 		}
-		// Synchronously update expired_at so that the client cannot log in when the membership expires.
-		expiredAt := newExpire.Unix()
+		// 只更新订阅时长与过期日期；expired_at 保持原值（0=永不过期），
+		// 保证订阅到期后用户仍可登录后台续费。
 		if err := tx.Model(&model.User{}).Where("id = ?", order.UserID).
 			Updates(map[string]interface{}{
 				"subscription_plan":      plan,
 				"subscription_expire_at": &newExpire,
-				"expired_at":             expiredAt,
 			}).Error; err != nil {
 			return err
 		}

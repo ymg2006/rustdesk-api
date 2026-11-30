@@ -23,6 +23,9 @@ func Init(g *gin.Engine) {
 	adg := g.Group("/api/admin")
 	LoginBind(adg)
 	adg.POST("/user/register", (&admin.User{}).Register)
+	// 管理后台首页需要展示后端版本，但 /api/server/info 是公共路由，
+	// 前端 baseURL 为 /api/admin 会请求到 /api/admin/server/info，这里补充注册。
+	adg.GET("/server/info", (&apic.Index{}).ServerInfo)
 
 	ConfigBind(adg)
 
@@ -66,7 +69,9 @@ func Init(g *gin.Engine) {
 	InviteCodeBind(adg)
 	OrderBind(adg)
 	SubscriptionBind(adg)
-	// Serve static files.
+	AccountOpLogBind(adg)
+	AddressBookOpLogBind(adg)
+	//访问静态文件
 	//g.StaticFS("/upload", http.Dir(global.Config.Gin.ResourcesPath+"/upload"))
 }
 
@@ -132,6 +137,8 @@ func ServerStatusBind(adg *gin.RouterGroup) {
 	rg := adg.Group("/server_status").Use(middleware.AdminPrivilege())
 	rg.GET("", cont.Status)
 	rg.GET("/list", cont.List)
+	// 独立的 api-server 自身状态：前端按需点击获取，不参与自动刷新
+	rg.GET("/api_stats", cont.ApiStats)
 	rg.POST("/create", cont.Create)
 	rg.POST("/update", cont.Update)
 	rg.POST("/delete", cont.Delete)
@@ -178,6 +185,8 @@ func UserBind(rg *gin.RouterGroup) {
 		aRP.GET("/detail/:id", cont.Detail)
 		aRP.POST("/create", cont.Create)
 		aRP.POST("/update", cont.Update)
+		// 仅改启用/禁用状态：列表开关专用，避免回写整行资料导致角色被覆盖
+		aRP.POST("/set_status", cont.SetStatus)
 		aRP.POST("/delete", cont.Delete)
 		aRP.POST("/changePwd", cont.UpdatePassword)
 		// Admin forced MFA reset for account recovery.
@@ -251,6 +260,11 @@ func PeerBind(rg *gin.RouterGroup) {
 		aR.POST("/update", cont.Update)
 		aR.POST("/delete", cont.Delete)
 		aR.POST("/batchDelete", cont.BatchDelete)
+		// 地域批量下发（不由配置文件维护）
+		rgn := &admin.Region{}
+		aR.GET("/regions", rgn.List)
+		aR.POST("/batch-region", rgn.BatchSet)
+		aR.POST("/batch-region-by-row", rgn.BatchSetByRowId)
 	}
 }
 
@@ -293,6 +307,12 @@ func AuditBind(rg *gin.RouterGroup) {
 	afR.GET("/list", cont.FileList)
 	afR.POST("/delete", cont.FileDelete)
 	afR.POST("/batchDelete", cont.BatchFileDelete)
+	// 直连上报记录（合规审计）
+	pdCont := &admin.PunchDirectOk{}
+	pR := rg.Group("/punch_direct_ok").Use(middleware.AdminPrivilege())
+	pR.GET("/list", pdCont.List)
+	pR.POST("/delete", pdCont.Delete)
+	pR.POST("/batchDelete", pdCont.BatchDelete)
 }
 func AddressBookCollectionBind(rg *gin.RouterGroup) {
 	aR := rg.Group("/address_book_collection").Use(middleware.AdminPrivilege())
@@ -344,7 +364,36 @@ func ConfigBind(rg *gin.RouterGroup) {
 	aRf.GET("/get", rs.ConfigFileGet)
 	aRf.POST("/update", rs.ConfigFileUpdate)
 
-	// Service restart: admins only.
+	// 保留策略（日志/审计保留天数）：后台可配，保存后立即生效
+	// 注意：ConfigBind 在 adg.Use(BackendUserAuth()) 之前调用，所以这里必须
+	// 自己带上 BackendUserAuth，否则会变成未登录可访问。
+	rp := &admin.Retention{}
+	aRr := rg.Group("/retention").Use(middleware.BackendUserAuth(), middleware.AdminPrivilege())
+	aRr.GET("/info", rp.Info)
+	aRr.GET("/stats", rp.Stats)
+
+	// 集群节点管理：查看状态/负载、调整调度权重、下线、删除
+	nd := &admin.Node{}
+	aNd := rg.Group("/node").Use(middleware.BackendUserAuth(), middleware.AdminPrivilege())
+	aNd.GET("/list", nd.List)
+	aNd.POST("/update", nd.Update)
+	aNd.POST("/delete", nd.Delete)
+	aNd.GET("/score-config", nd.ScoreConfig)
+	aNd.POST("/score-config", nd.SaveScoreConfig)
+	aNd.POST("/refresh", nd.Refresh)
+	aNd.GET("/regions", (&admin.Region{}).List)
+	aNd.GET("/config", nd.GetConfig)
+	aNd.POST("/config", nd.SaveConfig)
+	aNd.GET("/static-relays", nd.StaticRelays)
+	aNd.POST("/static-relays", nd.SaveStaticRelays)
+	// 解除平台接管（Overrides 不能是单行道）
+	aNd.POST("/unlock", nd.Unlock)
+	// 节点专用密钥（X-Node-Secret）
+	aNd.GET("/secret", nd.GetSecret)
+	aNd.POST("/secret", nd.SaveSecret)
+	aRr.POST("/update", rp.Update)
+
+	// 重启服务：仅管理员
 	aR.POST("/restart", middleware.AdminPrivilege(), rs.ServiceRestart)
 }
 
@@ -524,4 +573,19 @@ func SubscriptionBind(adg *gin.RouterGroup) {
 	rg := adg.Group("/subscriptions").Use(middleware.AdminPrivilege())
 	rg.GET("/list", cont.List)
 	rg.POST("/extend", cont.Extend)
+	rg.POST("/terminate", cont.Terminate)
+}
+
+// AccountOpLogBind 账户操作审计日志（仅管理员）
+func AccountOpLogBind(adg *gin.RouterGroup) {
+	cont := &admin.AccountOpLog{}
+	rg := adg.Group("/account_op_log").Use(middleware.AdminPrivilege())
+	rg.GET("/list", cont.List)
+}
+
+// AddressBookOpLogBind 地址簿操作审计日志（仅管理员）
+func AddressBookOpLogBind(adg *gin.RouterGroup) {
+	cont := &admin.AddressBookOpLog{}
+	rg := adg.Group("/address_book_op_log").Use(middleware.AdminPrivilege())
+	rg.GET("/list", cont.List)
 }

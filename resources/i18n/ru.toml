@@ -158,6 +158,11 @@ description = "Decode oauth user info error."
 one = "Не удалось декодировать информацию о пользователе авторизации."
 other = "Не удалось декодировать информацию о пользователе авторизации."
 
+[PasswordRequired]
+description = "Password is required when creating a user."
+one = "При создании пользователя необходимо указать начальный пароль, иначе он не сможет войти."
+other = "При создании пользователя необходимо указать начальный пароль, иначе он не сможет войти."
+
 [OldPasswordError]
 description = "Old password error."
 one = "Неправильный старый пароль."
@@ -514,3 +519,7 @@ description = "Invalid cleanup years."
 one = "Недопустимые параметры. Можно очищать только сообщения старше 1 или 3 лет."
 other = "Недопустимые параметры. Можно очищать только сообщения старше 1 или 3 лет."
 
+[AdminAuthFailed]
+description = "Super admin authorization failed."
+one = "Ошибка авторизации суперадминистратора."
+other = "Ошибка авторизации суперадминистратора."

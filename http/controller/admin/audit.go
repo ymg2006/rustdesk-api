@@ -35,20 +35,19 @@ func (a *Audit) ConnList(c *gin.Context) {
 		return
 	}
 	res := service.AllService.AuditService.AuditConnList(query.Page, query.PageSize, func(tx *gorm.DB) {
-		if query.PeerId != "" {
-			tx.Where("peer_id like ?", "%"+query.PeerId+"%")
+		admin.ApplyAuditCommon(tx, query)
+		// action：留空时默认只看 new（保持原有行为）；
+		// 显式传值则可查 close 等其他动作。
+		if query.Action != "" {
+			tx.Where("action = ?", query.Action)
+		} else {
+			tx.Where("action = 'new'")
 		}
-		if query.FromPeer != "" {
-			tx.Where("from_peer like ?", "%"+query.FromPeer+"%")
-		}
-		tx.Where("action = 'new'")
-		tx.Order("id desc")
+		admin.ApplyAuditOrder(tx, query)
 	})
-	// Enrich with peer hostname/alias
+	// Enrich：主机名/别名/版本来自 peers 表；记录里已存的（写入时快照）优先。
 	type ConnEntry struct {
 		model.AuditConn
-		PeerHostname string `json:"peer_hostname"`
-		PeerAlias    string `json:"peer_alias"`
 		CloseTimeStr string `json:"close_time_str"`
 	}
 	var enriched []*ConnEntry
@@ -57,30 +56,54 @@ func (a *Audit) ConnList(c *gin.Context) {
 		if conn.PeerId != "" {
 			peerIds = append(peerIds, conn.PeerId)
 		}
+		if conn.FromPeer != "" {
+			peerIds = append(peerIds, conn.FromPeer)
+		}
 	}
-	hostMap := make(map[string]struct{ Hostname, Alias string })
+	type peerMeta struct{ Hostname, Alias, Version string }
+	hostMap := make(map[string]peerMeta)
 	if len(peerIds) > 0 {
 		type Pa struct {
 			Id       string
 			Hostname string
 			Alias    string
+			Version  string
 		}
 		var pa []Pa
-		service.DB.Model(&model.Peer{}).Where("id in ?", peerIds).Find(&pa)
+		service.DB.Model(&model.Peer{}).Select("id, hostname, alias, version").Where("id in ?", peerIds).Find(&pa)
 		for _, p := range pa {
-			hostMap[p.Id] = struct{ Hostname, Alias string }{p.Hostname, p.Alias}
+			hostMap[p.Id] = peerMeta{p.Hostname, p.Alias, p.Version}
 		}
 	}
 	for _, conn := range res.AuditConns {
 		h := hostMap[conn.PeerId]
+		fh := hostMap[conn.FromPeer]
+		// 版本/主机名/别名优先用连接发生时记录的值；老记录没存过，再用 peers 表的
+		// 现值兜底，这样升级前的历史数据也能显示这些信息。
+		if conn.Version == "" {
+			conn.Version = h.Version
+		}
+		if conn.FromVersion == "" {
+			conn.FromVersion = fh.Version
+		}
+		if conn.PeerHostname == "" {
+			conn.PeerHostname = h.Hostname
+		}
+		if conn.PeerAlias == "" {
+			conn.PeerAlias = h.Alias
+		}
+		if conn.FromHostname == "" {
+			conn.FromHostname = fh.Hostname
+		}
+		if conn.FromAlias == "" {
+			conn.FromAlias = fh.Alias
+		}
 		closeTimeStr := ""
 		if conn.CloseTime > 0 {
 			closeTimeStr = time.Unix(conn.CloseTime, 0).Format("2006-01-02 15:04:05")
 		}
 		enriched = append(enriched, &ConnEntry{
 			AuditConn:    *conn,
-			PeerHostname: h.Hostname,
-			PeerAlias:    h.Alias,
 			CloseTimeStr: closeTimeStr,
 		})
 	}
@@ -176,14 +199,18 @@ func (a *Audit) FileList(c *gin.Context) {
 		return
 	}
 	res := service.AllService.AuditService.AuditFileList(query.Page, query.PageSize, func(tx *gorm.DB) {
-		if query.PeerId != "" {
-			tx.Where("peer_id like ?", "%"+query.PeerId+"%")
+		admin.ApplyAuditCommon(tx, query)
+		// 文件日志专有筛选
+		if query.Path != "" {
+			tx.Where("path like ?", "%"+query.Path+"%")
 		}
-		if query.FromPeer != "" {
-			tx.Where("from_peer like ?", "%"+query.FromPeer+"%")
+		if query.IsFile != nil {
+			tx.Where("is_file = ?", *query.IsFile)
 		}
-		tx.Order("id desc")
+		admin.ApplyAuditOrder(tx, query)
 	})
+	// 版本 / 主机名 / 别名：老记录没存过，用 peers 表现值兜底
+	service.AllService.AuditService.FillFileListPeerInfo(res.AuditFiles)
 	response.Success(c, res)
 }
 

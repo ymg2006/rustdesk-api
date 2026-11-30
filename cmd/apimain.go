@@ -55,11 +55,20 @@ var rootCmd = &cobra.Command{
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		global.Logger.Info("API SERVER START")
-		http.ApiInit()
-		// Periodically clean up orphaned connection audit records in the background.
+		// Start background workers before the blocking HTTP listener.
 		go service.AllService.AuditService.StartStaleConnCloseSweep()
 		// Fast connection heartbeat checks based on conns heartbeats (60s timeout) to detect abnormal disconnects.
 		go service.AllService.AuditService.StartConnHeartbeatSweep()
+		// 日志目录磁盘空间不足自动清理（兜底；日常保留策略在 lib/logger 按天轮转里）
+		go service.AllService.LogCleanupService.StartLogCleanupSweep()
+		// 审计记录保留策略：默认保留 90 天（audit.retention-days 可配）
+		go service.AllService.AuditRetentionService.StartAuditRetentionSweep()
+		// 存储管理：站内消息 / 登录日志 / 操作日志按各自配置天数清理（0=不清理）
+		go service.AllService.StorageRetentionService.StartSweep()
+		// 集群节点健康检查：定期探测 hbbs/hbbr 可达性并回填 RTT，超时判定离线
+		go service.AllService.NodeService.StartHealthCheck()
+		// 阻塞式启动 HTTP 服务（放最后）
+		http.ApiInit()
 	},
 }
 
@@ -144,6 +153,7 @@ func InitGlobal() error {
 		Path:         global.Config.Logger.Path,
 		Level:        global.Config.Logger.Level,
 		ReportCaller: global.Config.Logger.ReportCaller,
+		MaxDays:      global.Config.Logger.EffectiveMaxDays(),
 	})
 
 	// Print a clock snapshot early during startup (configuration and logging are ready, HTTP is not started yet).
@@ -193,11 +203,18 @@ func InitGlobal() error {
 	// Role migration requires the users table. Run it only after the schema has
 	// been created/upgraded so clean PostgreSQL databases do not emit 42P01.
 	service.AllService.MigrateUserRoles()
+	service.AllService.EnsureAtLeastOneAdmin()
 	if err := initializeCache(&global.Config); err != nil {
 		return err
 	}
 	service.SetCache(global.Cache)
 	service.AllService.AlertService.StartChecker()
+
+	// 日志保留天数：后台可配（system_settings 表）优先于 config.yaml。
+	// 日志写入器在 DB 就绪前已初始化，这里补一次应用，使后台改过的值重启后仍生效。
+	logger.SetMaxDays(service.EffectiveLogMaxDays())
+	global.Logger.Infof("日志保留天数：%d 天（按天轮转）；审计记录保留天数：%d 天",
+		service.EffectiveLogMaxDays(), service.EffectiveAuditRetentionDays())
 
 	global.LoginLimiter = utils.NewLoginLimiter(utils.SecurityPolicy{
 		CaptchaThreshold: global.Config.App.CaptchaThreshold,
@@ -586,6 +603,11 @@ func DatabaseAutoUpdate() error {
 		&model.PayOrder{},
 		&model.InviteCode{},
 		&model.Announcement{},
+		&model.AccountOpLog{},
+		&model.AddressBookOpLog{},
+		&model.PunchDirectOk{},
+		&model.SystemSetting{},
+		&model.ServerNode{},
 	}
 	for _, m := range fallbackModels {
 		if err := db.AutoMigrate(m); err != nil {
@@ -682,6 +704,8 @@ func Migrate(version uint) error {
 		&model.ServerStatusMonitor{},
 		&model.PayOrder{},
 		&model.InviteCode{},
+		&model.AccountOpLog{},
+		&model.AddressBookOpLog{},
 	)
 	if err != nil {
 		return fmt.Errorf("migrate database schema: %w", err)

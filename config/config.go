@@ -85,6 +85,7 @@ type Config struct {
 	Ldap       Ldap       `mapstructure:"ldap"`
 	Cors       Cors       `mapstructure:"cors"`
 	Server     Server     `mapstructure:"server"`
+	Audit      Audit      `mapstructure:"audit"`
 	// Payment platform configuration.
 	Payment PaymentConfig `mapstructure:"payment"`
 	// Subscription plan configuration.

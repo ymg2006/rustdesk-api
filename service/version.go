@@ -131,7 +131,10 @@ func (s *AppReleaseService) Create(v *model.AppRelease) error {
 }
 
 func (s *AppReleaseService) Update(v *model.AppRelease) error {
-	result := DB.Model(v).Where("id = ?", v.Id).Updates(v)
+	result := DB.Model(v).Where("id = ?", v.Id).Updates(map[string]interface{}{
+		"version": v.Version, "platform": v.Platform, "url": v.Url,
+		"note": v.Note, "status": v.Status, "force_update": v.ForceUpdate,
+	})
 	if result.Error != nil {
 		return fmt.Errorf("update app release: %w", result.Error)
 	}
