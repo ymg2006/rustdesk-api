@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 )
 
 // 同一次操作的第二次尝试（120s 内、同 from_peer → 同 peer_id）应并入第一条记录：
@@ -103,10 +103,15 @@ func TestMergeConnAttemptKeepsOtherUsers(t *testing.T) {
 	s := &AuditService{}
 
 	db.Create(&model.AuditConn{Action: model.AuditActionNew, PeerId: "peer-1", FromPeer: "peer-2", ConnId: 1, Ip: "1.2.3.4"})
-	db.Create(&model.AuditConn{Action: model.AuditActionNew, PeerId: "peer-1", FromPeer: "peer-3", ConnId: 2, Ip: "5.6.7.8"})
+	other := &model.AuditConn{Action: model.AuditActionNew, PeerId: "peer-1", FromPeer: "peer-3", ConnId: 2, Ip: "5.6.7.8"}
+	if err := db.Create(other).Error; err != nil {
+		t.Fatal(err)
+	}
 
-	if got := s.MergeConnAttempt(&model.AuditConn{PeerId: "peer-1", FromPeer: "peer-3", ConnId: 2, Ip: "5.6.7.8"}); got != 0 {
-		t.Fatalf("不同用户不应互相合并，实际合并到 %d", got)
+	// An already authenticated attempt returns its own ID to acknowledge a
+	// duplicate event. It must never merge with the other controller's row.
+	if got := s.MergeConnAttempt(&model.AuditConn{PeerId: "peer-1", FromPeer: "peer-3", ConnId: 2, Ip: "5.6.7.8"}); got != other.Id {
+		t.Fatalf("duplicate event returned %d, want its own row %d", got, other.Id)
 	}
 	var n int64
 	db.Model(&model.AuditConn{}).Where("peer_id = ?", "peer-1").Count(&n)

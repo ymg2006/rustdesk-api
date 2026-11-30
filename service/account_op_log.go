@@ -1,7 +1,7 @@
 package service
 
 import (
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
@@ -12,12 +12,12 @@ type AccountOpLogService struct {
 // Log 记录一条账户操作审计日志
 func (s *AccountOpLogService) Log(operatorId uint, operatorName string, targetUserId uint, targetUsername, action, detail string) error {
 	l := &model.AccountOpLog{
-		OperatorId:    operatorId,
-		OperatorName:  operatorName,
-		TargetUserId:  targetUserId,
+		OperatorId:     operatorId,
+		OperatorName:   operatorName,
+		TargetUserId:   targetUserId,
 		TargetUsername: targetUsername,
-		Action:        action,
-		Detail:        detail,
+		Action:         action,
+		Detail:         detail,
 	}
 	return DB.Create(l).Error
 }

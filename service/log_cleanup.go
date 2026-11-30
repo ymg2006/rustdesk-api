@@ -7,8 +7,8 @@ import (
 	"sort"
 	"time"
 
-	"github.com/lejianwen/rustdesk-api/v2/global"
-	"github.com/lejianwen/rustdesk-api/v2/lib/logger"
+	"github.com/ymg2006/rustdesk-api/v2/global"
+	"github.com/ymg2006/rustdesk-api/v2/lib/logger"
 )
 
 // LogCleanupService 磁盘压力兜底清理。

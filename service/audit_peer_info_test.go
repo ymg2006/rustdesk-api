@@ -3,19 +3,19 @@ package service
 import (
 	"testing"
 
-	"github.com/lejianwen/rustdesk-api/v2/config"
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/glebarez/sqlite"
 	logrus "github.com/sirupsen/logrus"
-	"gorm.io/driver/sqlite"
+	"github.com/ymg2006/rustdesk-api/v2/config"
+	"github.com/ymg2006/rustdesk-api/v2/global"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
-// setupPeerAuditTestDB 内存 SQLite（迁移审计表与 peers 表）。
-// 与 setupRetentionTestDB 一样：CGO 不可用时 Skip，因为这是环境限制而非功能问题。
+// setupPeerAuditTestDB uses the same portable SQLite driver as production.
 func setupPeerAuditTestDB(t *testing.T) *gorm.DB {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
-		t.Skipf("sqlite 不可用（需要 CGO）: %v", err)
+		t.Fatalf("open SQLite: %v", err)
 	}
 	if sqlDB, err := db.DB(); err == nil {
 		sqlDB.SetMaxOpenConns(1)
@@ -23,12 +23,14 @@ func setupPeerAuditTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.AuditConn{}, &model.AuditFile{}, &model.Peer{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	oldDB, oldLog, oldCfg := DB, Logger, Config
+	oldDB, oldLog, oldCfg, oldGlobalLog := DB, Logger, Config, global.Logger
 	DB = db
 	Logger = logrus.New()
+	global.Logger = Logger
 	Config = &config.Config{}
 	t.Cleanup(func() {
 		DB, Logger, Config = oldDB, oldLog, oldCfg
+		global.Logger = oldGlobalLog
 	})
 	return db
 }

@@ -4,22 +4,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lejianwen/rustdesk-api/v2/config"
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/glebarez/sqlite"
 	logrus "github.com/sirupsen/logrus"
-	"gorm.io/driver/sqlite"
+	"github.com/ymg2006/rustdesk-api/v2/config"
+	"github.com/ymg2006/rustdesk-api/v2/global"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
-// setupRetentionTestDB 初始化内存 SQLite，只迁移审计相关三张表。
-//
-// 注意：sqlite 驱动需要 CGO。CGO_ENABLED=0 的环境（如未装 gcc 的 Windows
-// 开发机）会拿到 "stub" 驱动，这里直接 Skip 而不是 Fail —— 该环境限制与
-// 本功能无关（同目录 alert_test.go 也依赖 sqlite）。
+// setupRetentionTestDB uses the production SQLite driver without requiring CGO.
 func setupRetentionTestDB(t *testing.T) *gorm.DB {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
-		t.Skipf("sqlite 不可用（需要 CGO）: %v", err)
+		t.Fatalf("open SQLite: %v", err)
 	}
 	if sqlDB, err := db.DB(); err == nil {
 		sqlDB.SetMaxOpenConns(1) // 内存库需单连接
@@ -28,12 +25,14 @@ func setupRetentionTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("migrate: %v", err)
 	}
 
-	oldDB, oldLog, oldCfg := DB, Logger, Config
+	oldDB, oldLog, oldCfg, oldGlobalLog := DB, Logger, Config, global.Logger
 	DB = db
 	Logger = logrus.New()
+	global.Logger = Logger
 	Config = &config.Config{}
 	t.Cleanup(func() {
 		DB, Logger, Config = oldDB, oldLog, oldCfg
+		global.Logger = oldGlobalLog
 	})
 	return db
 }
@@ -49,7 +48,7 @@ func TestAuditRetentionPrunesOldRecords(t *testing.T) {
 	// 直接写 created_at 需要绕过 AutoTime 的自动填充，用 Exec 更可靠
 	for _, q := range []string{
 		"INSERT INTO audit_conns (peer_id, from_peer, conn_id, created_at, updated_at) VALUES ('b', 'a', 1, ?, ?)",
-		"INSERT INTO audit_files (peer_id, from_peer, conn_id, created_at, updated_at) VALUES ('b', 'a', 2, ?, ?)",
+		"INSERT INTO audit_files (peer_id, from_peer, created_at, updated_at) VALUES ('b', 'a', ?, ?)",
 		"INSERT INTO punch_direct_oks (peer_id, target, conn_type, created_at, updated_at) VALUES ('b', 'a', 'direct_v4', ?, ?)",
 	} {
 		if err := db.Exec(q, old, old).Error; err != nil {

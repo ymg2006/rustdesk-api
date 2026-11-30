@@ -3,7 +3,7 @@ package service
 import (
 	"strconv"
 
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 )
 
 // 后台可配置参数的键名

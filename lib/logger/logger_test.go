@@ -168,11 +168,11 @@ func TestIsOwnLogFile(t *testing.T) {
 	defer func() { curWriter = saved }()
 
 	cases := map[string]bool{
-		"log-2026-10-29.txt": true,
-		"log-2020-01-01.txt": true,
-		"log-notes.txt":      false, // 非日期
+		"log-2026-10-29.txt":   true,
+		"log-2020-01-01.txt":   true,
+		"log-notes.txt":        false, // 非日期
 		"other-2026-10-29.txt": false, // 前缀不符
-		"log-2026-10-29.log": false,  // 扩展名不符
+		"log-2026-10-29.log":   false, // 扩展名不符
 	}
 	for name, want := range cases {
 		if got := IsOwnLogFile(name); got != want {

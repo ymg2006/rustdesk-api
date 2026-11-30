@@ -1,7 +1,7 @@
 package service
 
 import (
-	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/ymg2006/rustdesk-api/v2/model"
 	"gorm.io/gorm"
 )
 
@@ -12,12 +12,12 @@ type AddressBookOpLogService struct {
 // Log 记录一条地址簿操作审计日志
 func (s *AddressBookOpLogService) Log(operatorId uint, operatorName string, userId uint, username, action, detail string) error {
 	l := &model.AddressBookOpLog{
-		OperatorId:    operatorId,
-		OperatorName:  operatorName,
-		UserId:        userId,
-		Username:      username,
-		Action:        action,
-		Detail:        detail,
+		OperatorId:   operatorId,
+		OperatorName: operatorName,
+		UserId:       userId,
+		Username:     username,
+		Action:       action,
+		Detail:       detail,
 	}
 	return DB.Create(l).Error
 }

@@ -13,8 +13,8 @@ package model
 //     连接是端到端加密的，服务端不解。
 type PunchDirectOk struct {
 	IdModel
-	PeerId     string `json:"peer_id" gorm:"default:'';not null;index"`
-	Target     string `json:"target" gorm:"default:'';not null;index"`
+	PeerId string `json:"peer_id" gorm:"default:'';not null;index"`
+	Target string `json:"target" gorm:"default:'';not null;index"`
 	// direct_v4 | direct_v6 | relay（relay 表示打洞失败回退中继，属正常路径）
 	ConnType   string `json:"conn_type" gorm:"default:'';not null;index"`
 	PublicAddr string `json:"public_addr" gorm:"default:'';not null"`
