@@ -1,6 +1,8 @@
 package jwt
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"fmt"
 	"github.com/golang-jwt/jwt/v5"
 	"time"
@@ -68,6 +70,7 @@ type MfaClaims struct {
 }
 
 // GenerateMfaToken generates a temporary MFA token, valid for 5 minutes
+// Its derived signing key keeps an unfinished challenge out of the hbbs access-token trust domain.
 func (s *Jwt) GenerateMfaToken(userId uint) string {
 	if len(s.Key) == 0 {
 		return ""
@@ -78,7 +81,7 @@ func (s *Jwt) GenerateMfaToken(userId uint) string {
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)),
 		},
 	})
-	token, err := t.SignedString(s.Key)
+	token, err := t.SignedString(s.mfaSigningKey())
 	if err != nil {
 		return ""
 	}
@@ -87,13 +90,16 @@ func (s *Jwt) GenerateMfaToken(userId uint) string {
 
 // ParseMfaToken parses MFA temporary token
 func (s *Jwt) ParseMfaToken(tokenString string) (uint, error) {
+	if len(s.Key) == 0 {
+		return 0, fmt.Errorf("MFA signing key is not configured")
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &MfaClaims{}, func(token *jwt.Token) (interface{}, error) {
 		// SECURITY: Same as above, the MFA temporary token also needs to verify the signature algorithm to prevent forgery.
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
-		return s.Key, nil
-	})
+		return s.mfaSigningKey(), nil
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	if err != nil {
 		return 0, err
 	}
@@ -101,4 +107,10 @@ func (s *Jwt) ParseMfaToken(tokenString string) (uint, error) {
 		return claims.UserId, nil
 	}
 	return 0, err
+}
+
+func (s *Jwt) mfaSigningKey() []byte {
+	mac := hmac.New(sha256.New, s.Key)
+	_, _ = mac.Write([]byte("rustdesk-api:mfa-token:v1"))
+	return mac.Sum(nil)
 }
