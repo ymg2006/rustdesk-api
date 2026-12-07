@@ -117,7 +117,9 @@ func (us *UserService) Login(u *model.User, llog *model.LoginLog) *model.UserTok
 		ExpiredAt:   us.UserTokenExpireTimestamp(),
 		Fingerprint: fp,
 	}
-	DB.Create(ut)
+	if err := DB.Create(ut).Error; err != nil {
+		return nil
+	}
 	llog.UserTokenId = ut.UserId
 	DB.Create(llog)
 	if llog.Uuid != "" {
@@ -391,8 +393,11 @@ func (us *UserService) InfoByOauthId(op string, openId string) *model.User {
 
 // RegisterByOauth Register
 func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (error, *model.User) {
-	Lock.Lock("registerByOauth")
-	defer Lock.UnLock("registerByOauth")
+	Lock.Lock("oauthIdentityBinding")
+	defer Lock.UnLock("oauthIdentityBinding")
+	if oauthUser == nil || oauthUser.OpenId == "" {
+		return errors.New("OauthRegisterFailed"), nil
+	}
 	ut := AllService.OauthService.UserThirdInfo(op, oauthUser.OpenId)
 	if ut.Id != 0 {
 		return nil, us.InfoById(ut.UserId)
@@ -401,49 +406,48 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	if err != nil {
 		return err, nil
 	}
-	//check if this email has been registered
-	email := oauthUser.Email
-	// only email is not empty
-	if email != "" {
-		email = strings.ToLower(email)
-		// update email to oauthUser, in case it contain upper case
-		oauthUser.Email = email
-		// call this, if find user by email, it will update the email to local database
-		user, ldapErr := AllService.LdapService.GetUserInfoByEmailLocal(email)
-		// If we enable ldap, and the error is not ErrLdapUserNotFound, return the error because we could not sure if the user is not found in ldap
-		if !(errors.Is(ldapErr, ErrLdapNotEnabled) || errors.Is(ldapErr, ErrLdapUserNotFound) || ldapErr == nil) {
-			return ldapErr, user
+	// Local email addresses have no ownership-verification record. Even a provider-verified
+	// email cannot establish ownership of a local account: require authenticated explicit binding.
+	oauthUser.Email = strings.ToLower(strings.TrimSpace(oauthUser.Email))
+	if oauthUser.Email != "" {
+		var count int64
+		if err := DB.Model(&model.User{}).Where("LOWER(email) = ?", oauthUser.Email).Count(&count).Error; err != nil {
+			return errors.New("OauthRegisterFailed"), nil
 		}
-		if user.Id == 0 {
-			// this means the user is not found in ldap, maybe ldao is not enabled
-			user = us.InfoByEmail(email)
-		}
-		if user.Id != 0 {
-			ut.FromOauthUser(user.Id, oauthUser, oauthType, op)
-			DB.Create(ut)
-			return nil, user
+		if count > 0 {
+			return errors.New("OauthExplicitBindingRequired"), nil
 		}
 	}
 
-	tx := DB.Begin()
 	ut = &model.UserThird{}
 	ut.FromOauthUser(0, oauthUser, oauthType, op)
 	// The initial username should be formatted
 	username := us.formatUsername(oauthUser.Username)
+	if username == "" {
+		username = "oidc_user"
+	}
 	usernameUnique := us.GenerateUsernameByOauth(username)
 	user := &model.User{
 		Username: usernameUnique,
 		GroupId:  1,
 	}
 	oauthUser.ToUser(user, false)
-	tx.Create(user)
-	if user.Id == 0 {
+	tx := DB.Begin()
+	if tx.Error != nil {
+		return errors.New("OauthRegisterFailed"), nil
+	}
+	if err := tx.Create(user).Error; err != nil {
 		tx.Rollback()
 		return errors.New("OauthRegisterFailed"), user
 	}
 	ut.UserId = user.Id
-	tx.Create(ut)
-	tx.Commit()
+	if err := tx.Create(ut).Error; err != nil {
+		tx.Rollback()
+		return errors.New("OauthRegisterFailed"), nil
+	}
+	if err := tx.Commit().Error; err != nil {
+		return errors.New("OauthRegisterFailed"), nil
+	}
 	return nil, user
 }
 

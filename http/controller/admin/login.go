@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"strings"
@@ -296,11 +297,12 @@ func (ct *Login) OidcAuth(c *gin.Context) {
 		Uuid:     f.Uuid,
 		Verifier: verifier,
 		Nonce:    nonce,
-	}, 3600) // webauto process: Set TTL to 1 hour to avoid administrator login timeout
+	}, service.OauthTransactionTTL)
 
 	response.Success(c, gin.H{
-		"code": state,
-		"url":  url,
+		"code":       state,
+		"url":        url,
+		"expires_in": service.OauthTransactionTTL,
 	})
 }
 
@@ -320,6 +322,36 @@ func (ct *Login) OidcAuthQuery(c *gin.Context) {
 		return
 	}
 	responseLoginSuccess(c, u, ut)
+	service.AllService.OauthService.LogTransaction(c.Query("code"), "session_cookie_issued")
+}
+
+// OidcCancel abandons only the supplied web authentication transaction.
+func (ct *Login) OidcCancel(c *gin.Context) {
+	var q apiReq.OidcAuthQuery
+	if c.ShouldBindJSON(&q) != nil || q.Code == "" {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	os := service.AllService.OauthService
+	unlock := os.LockTransaction(q.Code)
+	defer unlock()
+	if item := os.GetOauthCache(q.Code); item != nil &&
+		(item.Action != service.OauthActionTypeLogin || item.DeviceType != model.LoginLogClientWebAdmin) {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
+	token, _ := c.Cookie("access_token")
+	if os.CanResumeCompletion(q.Code, token) {
+		user, _ := service.AllService.UserService.InfoByAccessToken(token, "")
+		if user.Id != 0 {
+			_ = service.AllService.UserService.Logout(user, token)
+		}
+		clearAuthCookie(c)
+	}
+	os.DeleteOauthCache(q.Code)
+	os.ForgetCompletion(q.Code)
+	os.LogTransaction(q.Code, "cancelled")
+	response.Success(c, nil)
 }
 
 // setAuthCookie sets the session cookie: HttpOnly to prevent XSS reading, SameSite=Lax to mitigate CSRF.
@@ -349,6 +381,10 @@ func clearAuthCookie(c *gin.Context) {
 }
 
 func responseLoginSuccess(c *gin.Context, u *model.User, ut *model.UserToken) {
+	if u == nil || ut == nil {
+		response.Error(c, response.TranslateMsg(c, "LoginFailed"))
+		return
+	}
 	// The token is only issued through HttpOnly Cookie and is no longer returned to the front-end JS, fundamentally eliminating the risk of XSS theft.
 	setAuthCookie(c, ut.Token, int(ut.ExpiredAt-time.Now().Unix()))
 	// 与 middleware 的 [AUTH] reject 日志配套：记录本次签发的 token 标签、
@@ -358,7 +394,7 @@ func responseLoginSuccess(c *gin.Context, u *model.User, ut *model.UserToken) {
 		"[AUTH] issue path=%s uid=%d token=%s fp=%s ua_len=%d exp=%d secure=%t",
 		c.FullPath(), u.Id,
 		shortTag(ut.Token), shortTag(utils.Md5(ua)), len(ua), ut.ExpiredAt,
-		c.Request.TLS != nil,
+		c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https"),
 	)
 	lp := &adResp.LoginPayload{}
 	lp.FromUser(u)
@@ -372,8 +408,6 @@ func shortTag(v string) string {
 	if v == "" {
 		return "-"
 	}
-	if len(v) <= 8 {
-		return v
-	}
-	return v[:8]
+	hash := sha256.Sum256([]byte(v))
+	return fmt.Sprintf("%x", hash[:6])
 }

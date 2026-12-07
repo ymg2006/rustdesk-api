@@ -27,7 +27,8 @@ func (o *Oauth) Info(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ItemNotFound"))
 		return
 	}
-	response.Success(c, v)
+	response.Success(c, gin.H{"op": v.Op, "third_name": v.Name, "device_type": v.DeviceType,
+		"device_name": v.DeviceName, "id": v.Id})
 }
 
 func (o *Oauth) ToBind(c *gin.Context) {
@@ -57,7 +58,7 @@ func (o *Oauth) ToBind(c *gin.Context) {
 		UserId:   u.Id,
 		Verifier: verifier,
 		Nonce:    nonce,
-	}, 5*60)
+	}, 5*60) // Preserve the shorter, existing explicit-binding window.
 
 	response.Success(c, gin.H{
 		"code": state,
@@ -77,15 +78,21 @@ func (o *Oauth) Confirm(c *gin.Context) {
 		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
 		return
 	}
+	unlock := service.AllService.OauthService.LockTransaction(j.Code)
+	defer unlock()
 	v := service.AllService.OauthService.GetOauthCache(j.Code)
 	if v == nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OauthExpired"))
 		return
 	}
+	if v.Action != service.OauthActionTypeLogin || v.Op != "webauth" || v.UserId != 0 {
+		response.Fail(c, 101, response.TranslateMsg(c, "ParamsError"))
+		return
+	}
 	u := service.AllService.UserService.CurUser(c)
 	v.UserId = u.Id
 	service.AllService.OauthService.SetOauthCache(j.Code, v, 0)
-	response.Success(c, v)
+	response.Success(c, gin.H{"device_type": v.DeviceType})
 }
 
 func (o *Oauth) BindConfirm(c *gin.Context) {
@@ -100,9 +107,16 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 		return
 	}
 	oauthService := service.AllService.OauthService
+	unlock := oauthService.LockTransaction(j.Code)
+	defer unlock()
 	oauthCache := oauthService.GetOauthCache(j.Code)
 	if oauthCache == nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OauthExpired"))
+		return
+	}
+	if oauthCache.Action != service.OauthActionTypeLogin || !oauthCache.CallbackComplete ||
+		oauthCache.OpenId == "" || oauthCache.UserId != 0 || oauthCache.Failure != "" {
+		response.Fail(c, 101, response.TranslateMsg(c, "BindFail"))
 		return
 	}
 	oauthUser := oauthCache.ToOauthUser()
@@ -117,7 +131,8 @@ func (o *Oauth) BindConfirm(c *gin.Context) {
 
 	oauthCache.UserId = user.Id
 	oauthService.SetOauthCache(j.Code, oauthCache, 0)
-	response.Success(c, oauthCache)
+	oauthService.LogTransaction(j.Code, "bound")
+	response.Success(c, gin.H{"device_type": oauthCache.DeviceType})
 }
 
 func (o *Oauth) Unbind(c *gin.Context) {

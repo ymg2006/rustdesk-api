@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
@@ -52,11 +53,12 @@ func (o *Oauth) OidcAuth(c *gin.Context) {
 		DeviceType: f.DeviceInfo.Type,
 		Verifier:   verifier,
 		Nonce:      nonce,
-	}, 3600) // webauto process: Admin may take 5+ minutes to log in, set TTL to 1 hour
+	}, service.OauthTransactionTTL)
 	//fmt.Println("code url", code, url)
 	c.JSON(http.StatusOK, gin.H{
-		"code": state,
-		"url":  url,
+		"code":       state,
+		"url":        url,
+		"expires_in": service.OauthTransactionTTL,
 	})
 }
 
@@ -72,14 +74,39 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 	}
 
 	// Get OAuth cache
+	unlock := service.AllService.OauthService.LockTransaction(q.Code)
+	defer unlock()
 	v := service.AllService.OauthService.GetOauthCache(q.Code)
 	if v == nil {
+		if strings.HasPrefix(c.FullPath(), "/api/admin/") {
+			token, _ := c.Cookie("access_token")
+			if service.AllService.OauthService.CanResumeCompletion(q.Code, token) {
+				u, ut := service.AllService.UserService.InfoByAccessToken(token, utils.Md5(c.GetHeader("User-Agent")))
+				if u.Id != 0 && service.AllService.UserService.CheckUserEnable(u) && !service.AllService.UserService.IsUserExpired(u) {
+					return u, ut
+				}
+			}
+		}
 		response.Error(c, response.TranslateMsg(c, "OauthExpired"))
+		return nil, nil
+	}
+	if v.Action != service.OauthActionTypeLogin ||
+		(strings.HasPrefix(c.FullPath(), "/api/admin/") != (v.DeviceType == model.LoginLogClientWebAdmin)) {
+		response.Error(c, response.TranslateMsg(c, "ParamsError"))
+		return nil, nil
+	}
+	if v.Failure != "" {
+		service.AllService.OauthService.DeleteOauthCache(q.Code)
+		response.Error(c, response.TranslateMsg(c, v.Failure))
 		return nil, nil
 	}
 
 	// If UserId is 0, it means it is still being authorized.
 	if v.UserId == 0 {
+		if v.DeviceType == model.LoginLogClientWebAdmin {
+			response.Success(c, gin.H{"pending": true})
+			return nil, nil
+		}
 		//fix: 1.4.2 webclient oidc
 		c.JSON(http.StatusOK, gin.H{"message": response.TranslateMsg(c, "AuthorizationInProgress"), "error": response.TranslateMsg(c, "NoAuthedOidcFound")})
 		return nil, nil
@@ -87,13 +114,14 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 
 	// Get user information
 	u = service.AllService.UserService.InfoById(v.UserId)
-	if u == nil {
+	if u == nil || u.Id == 0 || !service.AllService.UserService.CheckUserEnable(u) || service.AllService.UserService.IsUserExpired(u) {
 		response.Error(c, response.TranslateMsg(c, "UserNotFound"))
 		return nil, nil
 	}
 
 	// Delete OAuth cache
 	service.AllService.OauthService.DeleteOauthCache(q.Code)
+	service.AllService.OauthService.LogTransaction(q.Code, "consumed")
 
 	// Create login log and generate user token
 	ut = service.AllService.UserService.Login(u, &model.LoginLog{
@@ -110,6 +138,9 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 	if ut == nil {
 		response.Error(c, response.TranslateMsg(c, "LoginFailed"))
 		return nil, nil
+	}
+	if v.DeviceType == model.LoginLogClientWebAdmin {
+		service.AllService.OauthService.RememberCompletion(q.Code, ut.Token)
 	}
 
 	// Return user token
@@ -157,12 +188,37 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 	}
 	cacheKey := state
 	oauthService := service.AllService.OauthService
+	unlock := oauthService.LockTransaction(cacheKey)
+	defer unlock()
+	oauthService.LogTransaction(cacheKey, "callback_received")
 	//Get from cache
 	oauthCache := oauthService.GetOauthCache(cacheKey)
 	if oauthCache == nil {
 		c.HTML(http.StatusOK, "oauth_fail.html", gin.H{
 			"message": "OauthExpired",
 		})
+		return
+	}
+	if oauthCache.CallbackComplete {
+		c.HTML(http.StatusOK, "oauth_fail.html", gin.H{"message": "OauthHasBeenSuccess"})
+		return
+	}
+	// Reserve callback processing before exchange; no code or binding may be replayed.
+	oauthCache.CallbackComplete = true
+	oauthService.SetOauthCache(cacheKey, oauthCache, 0)
+	fail := func(reason string) {
+		oauthCache.Failure = reason
+		oauthCache.Verifier, oauthCache.Nonce = "", ""
+		oauthService.SetOauthCache(cacheKey, oauthCache, 0)
+		oauthService.LogTransaction(cacheKey, "callback_failed")
+		if oauthCache.DeviceType == model.LoginLogClientWebAdmin {
+			c.Redirect(http.StatusFound, "/_admin/#/auth/complete")
+		} else {
+			c.HTML(http.StatusOK, "oauth_fail.html", gin.H{"message": reason})
+		}
+	}
+	if c.Query("error") != "" || c.Query("code") == "" {
+		fail("OauthFailed")
 		return
 	}
 	nonce := oauthCache.Nonce
@@ -174,12 +230,27 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 	code := c.Query("code")
 	err, oauthUser := oauthService.Callback(code, verifier, op, nonce)
 	if err != nil {
-		c.HTML(http.StatusOK, "oauth_fail.html", gin.H{
-			"message":     "OauthFailed",
-			"sub_message": err.Error(),
-		})
+		switch err.Error() {
+		case "GetOauthTokenError", "IdTokenVerifyError", "IDTokenClaimsError", "NonceDoesNotMatch", "GetOauthUserInfoError", "DecodeOauthUserInfoError":
+			oauthService.LogTransaction(cacheKey, err.Error())
+		default:
+			oauthService.LogTransaction(cacheKey, "provider_unavailable")
+		}
+		fail("OauthFailed")
 		return
 	}
+	if oauthUser == nil || oauthUser.OpenId == "" {
+		fail("OauthFailed")
+		return
+	}
+	if oauthService.GetOauthCache(cacheKey) == nil {
+		fail("OauthExpired")
+		return
+	}
+	oauthCache.Verifier, oauthCache.Nonce = "", ""
+	oauthService.LogTransaction(cacheKey, "token_exchange_succeeded")
+	oauthService.LogTransaction(cacheKey, "identity_validated")
+	oauthService.LogTransaction(cacheKey, "userinfo_retrieved")
 	userId := oauthCache.UserId
 	openid := oauthUser.OpenId
 	if action == service.OauthActionTypeBind {
@@ -195,7 +266,7 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 		}
 		//binding
 		user = service.AllService.UserService.InfoById(userId)
-		if user == nil {
+		if user == nil || user.Id == 0 || !service.AllService.UserService.CheckUserEnable(user) || service.AllService.UserService.IsUserExpired(user) {
 			c.HTML(http.StatusOK, "oauth_fail.html", gin.H{
 				"message": "ItemNotFound",
 			})
@@ -209,6 +280,8 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 			})
 			return
 		}
+		oauthService.DeleteOauthCache(cacheKey)
+		oauthService.LogTransaction(cacheKey, "bound")
 		c.HTML(http.StatusOK, "oauth_success.html", gin.H{
 			"message": "BindSuccess",
 		})
@@ -224,10 +297,13 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 		}
 		user = service.AllService.UserService.InfoByOauthId(op, openid)
 		if user == nil {
+			oauthService.LogTransaction(cacheKey, "account_not_bound")
 			oauthConfig := oauthService.InfoByOp(op)
-			if !*oauthConfig.AutoRegister {
+			if oauthConfig.AutoRegister == nil || !*oauthConfig.AutoRegister {
 				//c.String(http.StatusInternalServerError, "The user has not been bound yet, please bind it first")
 				oauthCache.UpdateFromOauthUser(oauthUser)
+				oauthService.SetOauthCache(cacheKey, oauthCache, 0)
+				oauthService.LogTransaction(cacheKey, "binding_required")
 				c.Redirect(http.StatusFound, "/_admin/#/oauth/bind/"+cacheKey)
 				return
 			}
@@ -235,25 +311,21 @@ func (o *Oauth) OauthCallback(c *gin.Context) {
 			//Automatic registration
 			err, user = service.AllService.UserService.RegisterByOauth(oauthUser, op)
 			if err != nil {
-				c.HTML(http.StatusOK, "oauth_fail.html", gin.H{
-					"message": err.Error(),
-				})
+				fail(err.Error())
 				return
 			}
+			oauthService.LogTransaction(cacheKey, "registered")
+		}
+		if !service.AllService.UserService.CheckUserEnable(user) || service.AllService.UserService.IsUserExpired(user) {
+			fail("LoginFailed")
+			return
 		}
 		oauthCache.UserId = user.Id
 		oauthService.SetOauthCache(cacheKey, oauthCache, 0)
 		// If it is webadmin, jump to webadmin after successful login.
 		if oauthCache.DeviceType == model.LoginLogClientWebAdmin {
-			/*service.AllService.UserService.Login(u, &model.LoginLog{
-				UserId:   u.Id,
-				Client:   "webadmin",
-				Uuid:     "", //must be empty
-				Ip:       c.ClientIP(),
-				Type:     model.LoginLogTypeOauth,
-				Platform: oauthService.DeviceOs,
-			})*/
-			c.Redirect(http.StatusFound, "/_admin/#/")
+			oauthService.LogTransaction(cacheKey, "ready")
+			c.Redirect(http.StatusFound, "/_admin/#/auth/complete")
 			return
 		}
 		c.HTML(http.StatusOK, "oauth_success.html", gin.H{

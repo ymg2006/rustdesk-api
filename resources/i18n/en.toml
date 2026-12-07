@@ -515,3 +515,6 @@ description = "Invalid cleanup years."
 one = "Invalid parameters. Only messages older than 1 or 3 years can be cleaned."
 other = "Invalid parameters. Only messages older than 1 or 3 years can be cleaned."
 
+[OauthExplicitBindingRequired]
+other = "An account with this email already exists. Sign in to that account and explicitly bind your identity provider in your profile."
+

@@ -11,7 +11,8 @@ func Logger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		global.Logger.WithFields(
 			logrus.Fields{
-				"uri":    c.Request.URL,
+				// Use the registered route: query strings and OAuth path parameters contain credentials.
+				"uri":    c.FullPath(),
 				"ip":     c.ClientIP(),
 				"method": c.Request.Method,
 			}).Debug("Request")

@@ -162,6 +162,7 @@ func LoginBind(rg *gin.RouterGroup) {
 	rg.GET("/login-options", cont.LoginOptions)
 	rg.POST("/oidc/auth", cont.OidcAuth)
 	rg.GET("/oidc/auth-query", cont.OidcAuthQuery)
+	rg.POST("/oidc/cancel", cont.OidcCancel)
 }
 
 func UserBind(rg *gin.RouterGroup) {

@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -17,10 +19,8 @@ func tokenTag(v string) string {
 	if v == "" {
 		return "-"
 	}
-	if len(v) <= 8 {
-		return v
-	}
-	return v[:8]
+	hash := sha256.Sum256([]byte(v))
+	return fmt.Sprintf("%x", hash[:6])
 }
 
 // logAuthReject 记录后台鉴权被拒的**精确原因**。

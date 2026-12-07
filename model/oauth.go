@@ -83,6 +83,9 @@ func (oa *Oauth) FormatOauthInfo() error {
 	if oa.PkceMethod == "" {
 		oa.PkceMethod = PKCEMethodS256
 	}
+	if *oa.PkceEnable && oa.PkceMethod != PKCEMethodS256 && oa.PkceMethod != PKCEMethodPlain {
+		return errors.New("invalid PKCE method")
+	}
 	return nil
 }
 
